@@ -1,3 +1,4 @@
+
 pipeline {
     agent any
 
@@ -23,15 +24,31 @@ pipeline {
                 sh 'docker image inspect gabriel-flask-app:latest'
             }
         }
+
+        stage('Deploy to EC2') {
+            steps {
+                echo 'Deploying Flask application'
+
+                sh '''
+                    docker rm -f gabriel-flask-container 2>/dev/null || true
+
+                    docker run -d \
+                        --restart unless-stopped \
+                        -p 5001:5001 \
+                        --name gabriel-flask-container \
+                        gabriel-flask-app:latest
+                '''
+            }
+        }
     }
 
     post {
         success {
-            echo 'CI pipeline completed successfully!'
+            echo 'Flask application deployed successfully!'
         }
 
         failure {
-            echo 'CI pipeline failed. Check the console output.'
+            echo 'Pipeline failed. Check the console output.'
         }
     }
 }
