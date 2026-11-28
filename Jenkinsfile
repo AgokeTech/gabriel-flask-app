@@ -27,7 +27,7 @@ pipeline {
 
         stage('Deploy and Health Check') {
             steps {
-                echo 'Deploying Flask application with rollback protection'
+                echo 'Deploying with automatic rollback protection'
 
                 sh '''
                     set -eu
@@ -38,67 +38,151 @@ pipeline {
 
                     HAD_PREVIOUS=false
 
+                    echo "Checking existing application"
+
                     if docker container inspect "$CONTAINER" >/dev/null 2>&1; then
-                        echo "Saving previous working image"
+
+                        echo "Existing container found"
 
                         OLD_IMAGE_ID=$(docker inspect --format='{{.Image}}' "$CONTAINER")
 
-                        docker tag "$OLD_IMAGE_ID" "$ROLLBACK_IMAGE"
+                        if docker image inspect "$OLD_IMAGE_ID" >/dev/null 2>&1; then
+
+                            echo "Preserving currently running image"
+                            docker tag "$OLD_IMAGE_ID" "$ROLLBACK_IMAGE"
+
+                        elif docker image inspect "$ROLLBACK_IMAGE" >/dev/null 2>&1; then
+
+                            echo "Using existing rollback image"
+
+                        else
+
+                            echo "ERROR: No previous image is available"
+                            echo "Existing application will be left untouched"
+                            exit 1
+
+                        fi
 
                         HAD_PREVIOUS=true
 
-                        docker rm -f "$CONTAINER"
-                    fi
+                        echo "Removing previous container"
 
-                    echo "Starting new application"
-
-                    docker run -d \
-                        --restart unless-stopped \
-                        -p 5001:5001 \
-                        --name "$CONTAINER" \
-                        "$IMAGE"
-
-                    echo "Checking application health"
-
-                    HEALTHY=false
-
-                    for attempt in $(seq 1 12); do
-                        if curl -fsS http://localhost:5001/ >/dev/null; then
-                            HEALTHY=true
-                            break
+                        if ! docker rm -f "$CONTAINER"; then
+                            echo "ERROR: Could not remove previous container"
+                            exit 1
                         fi
 
-                        echo "Health check attempt $attempt failed. Waiting..."
-                        sleep 5
-                    done
+                    elif docker image inspect "$ROLLBACK_IMAGE" >/dev/null 2>&1; then
 
-                    if [ "$HEALTHY" = true ]; then
-                        echo "SUCCESS: New application is healthy"
-                        exit 0
+                        echo "No running container found"
+                        echo "A rollback image is available"
+                        HAD_PREVIOUS=true
+
+                    else
+
+                        echo "No previous application found"
+                        echo "This appears to be the initial deployment"
+
                     fi
 
-                    echo "ERROR: New application failed health checks"
+                    rollback_previous() {
 
-                    docker rm -f "$CONTAINER" || true
+                        echo "Removing failed deployment container"
+                        docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 
-                    if [ "$HAD_PREVIOUS" = true ]; then
-                        echo "Rolling back to previous image"
+                        if [ "$HAD_PREVIOUS" != true ]; then
+                            echo "No previous application is available for rollback"
+                            return 1
+                        fi
 
-                        docker run -d \
+                        if ! docker image inspect "$ROLLBACK_IMAGE" >/dev/null 2>&1; then
+                            echo "CRITICAL: Rollback image is unavailable"
+                            return 1
+                        fi
+
+                        echo "Starting previous application"
+
+                        if ! docker run -d \
                             --restart unless-stopped \
                             -p 5001:5001 \
                             --name "$CONTAINER" \
-                            "$ROLLBACK_IMAGE"
+                            "$ROLLBACK_IMAGE"; then
 
+                            echo "CRITICAL: Previous application failed to start"
+                            docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+                            return 1
+
+                        fi
+
+                        echo "Checking restored application health"
+
+                        for attempt in 1 2 3 4 5 6; do
+
+                            if curl -fsS --max-time 3 http://localhost:5001/ >/dev/null; then
+                                echo "ROLLBACK SUCCESSFUL: Previous application is healthy"
+                                return 0
+                            fi
+
+                            echo "Rollback health check attempt $attempt failed"
+                            sleep 5
+
+                        done
+
+                        echo "CRITICAL: Restored application failed its health checks"
+                        return 1
+                    }
+
+                    echo "Starting new application"
+
+                    if ! docker run -d \
+                        --restart unless-stopped \
+                        -p 5001:5001 \
+                        --name "$CONTAINER" \
+                        "$IMAGE"; then
+
+                        echo "ERROR: New application failed to start"
+
+                        if rollback_previous; then
+                            echo "Previous application successfully restored"
+                        else
+                            echo "CRITICAL: Automatic rollback was unsuccessful"
+                        fi
+
+                        exit 1
+                    fi
+
+                    echo "Checking new application health"
+
+                    HEALTHY=false
+
+                    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+
+                        if curl -fsS --max-time 3 http://localhost:5001/ >/dev/null; then
+
+                            HEALTHY=true
+                            echo "Application health check passed"
+                            break
+
+                        fi
+
+                        echo "Health check attempt $attempt failed"
                         sleep 5
 
-                        if curl -fsS http://localhost:5001/ >/dev/null; then
-                            echo "ROLLBACK SUCCESSFUL: Previous application restored"
-                        else
-                            echo "CRITICAL: Previous application could not be verified"
-                        fi
+                    done
+
+                    if [ "$HEALTHY" = true ]; then
+
+                        echo "SUCCESS: New application is healthy"
+                        exit 0
+
+                    fi
+
+                    echo "ERROR: New application failed its health checks"
+
+                    if rollback_previous; then
+                        echo "Previous application successfully restored"
                     else
-                        echo "No previous application available for rollback"
+                        echo "CRITICAL: Automatic rollback was unsuccessful"
                     fi
 
                     exit 1
@@ -108,12 +192,14 @@ pipeline {
     }
 
     post {
+
         success {
-            echo 'Flask application deployed and health check passed!'
+            echo 'Deployment successful. Health check passed!'
         }
 
         failure {
-            echo 'Deployment failed. Check the console output for rollback results.'
+            echo 'Deployment failed. Check the console output for details.'
         }
+
     }
 }
