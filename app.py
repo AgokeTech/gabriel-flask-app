@@ -6,7 +6,7 @@ app = Flask(__name__)
 def home():
     return """
     <h1>Welcome to My Auto Flask Application!</h1>
-    <p>Hello Gabriel! Testing Git branch Versioning!</p>
+    <p>Hello Gabriel! Testing automatic deployment!</p>
     <p>I am learning Flask and Docker.</p>
     <p>My application is running successfully!</p>
     """
